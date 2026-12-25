@@ -15,6 +15,16 @@ on:
           - ad-hoc
           - development
           - app-store-connect
+      runner:
+        description: "macOS runner pool (macos-15-intel avoids arm64 queue delays)"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-latest
+          - macos-15
+          - macos-14
 
 permissions:
   contents: read
@@ -26,9 +36,19 @@ env:
   IPA_NAME: ACID-NITROGEN-iOS.ipa
 
 jobs:
+  validate-linux:
+    name: Fast Validation (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Validate levels, assets, and sounds
+        run: python3 scripts/validate_levels.py
+
   build-ios:
     name: Build ACID & NITROGEN (.ipa)
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 25
 
     steps:
