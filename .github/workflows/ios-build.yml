@@ -27,7 +27,7 @@ on:
           - macos-14
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   SCHEME: AcidAndNitrogen
@@ -233,13 +233,38 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload ACID-NITROGEN-iOS.ipa
+      - name: Upload ACID-NITROGEN-iOS-ipa artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ACID-NITROGEN-iOS.ipa
+          name: ACID-NITROGEN-iOS-ipa
           path: build/artifact/ACID-NITROGEN-iOS.ipa
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish IPA directly to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+        run: |
+          set -euo pipefail
+          TAG="v1.0.0-build${GITHUB_RUN_NUMBER}"
+          IPA_PATH="build/artifact/$IPA_NAME"
+          SIZE_MB=$(awk "BEGIN {printf \"%.2f\", $(stat -f%z "$IPA_PATH") / 1048576}")
+          NOTES="Автоматическая сборка **ACID & NITROGEN** (\`${TAG}\`, режим: \`${SIGNING_MODE}\`, размер: \`${SIZE_MB} MB\`).
+
+          Скачивайте напрямую файл **\`${IPA_NAME}\`** ниже — без обёртки в \`.zip\`."
+          if [[ "$SIGNING_MODE" == "unsigned" ]]; then
+            NOTES="${NOTES}
+
+          > **Примечание:** сборка неподписанная (Режим A). Для установки на iPhone/iPad требуется подпись (AltStore / Sideloadly или добавление Apple Developer Secrets для Режима B)."
+          fi
+
+          gh release create "$TAG" "$IPA_PATH" \
+            --title "ACID & NITROGEN ${TAG}" \
+            --notes "$NOTES" \
+            --latest
+
+          echo "Published ${IPA_NAME} to GitHub Release: ${TAG}"
 
       - name: Upload build logs
         if: always()
