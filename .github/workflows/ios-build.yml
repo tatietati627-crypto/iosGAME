@@ -1,0 +1,237 @@
+name: Build iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      export_method:
+        description: "Signed export method (ad-hoc, development, app-store-connect)"
+        required: false
+        default: "ad-hoc"
+        type: choice
+        options:
+          - ad-hoc
+          - development
+          - app-store-connect
+
+permissions:
+  contents: read
+
+env:
+  SCHEME: AcidAndNitrogen
+  PROJECT: AcidAndNitrogen.xcodeproj
+  BUNDLE_ID: com.acidandnitrogen.game
+  IPA_NAME: ACID-NITROGEN-iOS.ipa
+
+jobs:
+  build-ios:
+    name: Build ACID & NITROGEN (.ipa)
+    runs-on: macos-15
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode & macOS environment
+        run: |
+          sw_vers
+          xcodebuild -version
+          mkdir -p build/logs
+
+      - name: Validate levels and asset manifest
+        run: |
+          python3 scripts/validate_levels.py | tee build/logs/level-validation.log
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project
+        run: |
+          xcodegen generate --spec project.yml
+          test -d "$PROJECT"
+
+      - name: Determine signing mode
+        id: signing
+        env:
+          CERT_B64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          CERT_PASS: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          PROFILE_B64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [[ -n "$CERT_B64" && -n "$CERT_PASS" && -n "$PROFILE_B64" && -n "$TEAM_ID" ]]; then
+            echo "mode=signed" >> "$GITHUB_OUTPUT"
+            echo "Signing mode: MODE B (Signed IPA with Apple Developer credentials)"
+          else
+            echo "mode=unsigned" >> "$GITHUB_OUTPUT"
+            echo "Signing mode: MODE A (Unsigned compile & archive verification — no Apple credentials found)"
+          fi
+
+      - name: Setup Apple signing certificate & provisioning profile (Mode B)
+        if: steps.signing.outputs.mode == 'signed'
+        id: certs
+        env:
+          CERT_B64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          CERT_PASS: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          PROFILE_B64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          KEYCHAIN_PASS: ${{ secrets.IOS_KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/dist.p12"
+          PROFILE_PATH="$RUNNER_TEMP/profile.mobileprovision"
+          KC_PASS="${KEYCHAIN_PASS:-temporary_ci_keychain_password}"
+
+          echo "$CERT_B64" | base64 --decode > "$CERT_PATH"
+          echo "$PROFILE_B64" | base64 --decode > "$PROFILE_PATH"
+
+          security create-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KC_PASS" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          PROFILE_PLIST="$RUNNER_TEMP/profile.plist"
+          security cms -D -i "$PROFILE_PATH" > "$PROFILE_PLIST"
+          UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$PROFILE_PLIST")
+          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c 'Print :Name' "$PROFILE_PLIST")
+          cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/${UUID}.mobileprovision"
+
+          echo "profile_uuid=$UUID" >> "$GITHUB_OUTPUT"
+          echo "profile_name=$PROFILE_NAME" >> "$GITHUB_OUTPUT"
+          echo "Installed provisioning profile: $PROFILE_NAME ($UUID)"
+
+      - name: Build & Archive (Mode B — Signed)
+        if: steps.signing.outputs.mode == 'signed'
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          PROFILE_SPEC: ${{ steps.certs.outputs.profile_name }}
+          EXPORT_METHOD: ${{ github.event.inputs.export_method || 'ad-hoc' }}
+        run: |
+          set -euo pipefail
+          xcodebuild archive \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "build/AcidAndNitrogen.xcarchive" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            CODE_SIGN_STYLE=Manual \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_SPEC" \
+            2>&1 | tee build/logs/xcodebuild-archive.log
+
+          cat > build/ExportOptions.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>${EXPORT_METHOD}</string>
+            <key>teamID</key>
+            <string>${TEAM_ID}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>stripSwiftSymbols</key>
+            <true/>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>${BUNDLE_ID}</key>
+              <string>${PROFILE_SPEC}</string>
+            </dict>
+          </dict>
+          </plist>
+          EOF
+
+          xcodebuild -exportArchive \
+            -archivePath "build/AcidAndNitrogen.xcarchive" \
+            -exportPath "build/ipa-out" \
+            -exportOptionsPlist "build/ExportOptions.plist" \
+            2>&1 | tee build/logs/xcodebuild-export.log
+
+          EXPORTED_IPA=$(find build/ipa-out -name '*.ipa' | head -n 1)
+          if [[ -z "$EXPORTED_IPA" || ! -s "$EXPORTED_IPA" ]]; then
+            echo "::error::Signed IPA export failed or produced an empty file."
+            exit 1
+          fi
+          mkdir -p build/artifact
+          cp "$EXPORTED_IPA" "build/artifact/$IPA_NAME"
+
+      - name: Build & Package Unsigned IPA (Mode A — Verification)
+        if: steps.signing.outputs.mode == 'unsigned'
+        run: |
+          set -euo pipefail
+          xcodebuild archive \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "build/AcidAndNitrogen.xcarchive" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee build/logs/xcodebuild-archive.log
+
+          APP_PATH=$(find build/AcidAndNitrogen.xcarchive/Products/Applications -maxdepth 1 -name '*.app' | head -n 1)
+          if [[ -z "$APP_PATH" || ! -d "$APP_PATH" ]]; then
+            echo "::error::Compiled .app bundle not found in archive."
+            exit 1
+          fi
+
+          mkdir -p build/unsigned-pkg/Payload build/artifact
+          cp -R "$APP_PATH" build/unsigned-pkg/Payload/
+          (cd build/unsigned-pkg && zip -qry "../artifact/$IPA_NAME" Payload)
+
+      - name: Verify IPA artifact integrity
+        run: |
+          set -euo pipefail
+          IPA_PATH="build/artifact/$IPA_NAME"
+          if [[ ! -f "$IPA_PATH" || ! -s "$IPA_PATH" ]]; then
+            echo "::error::Expected artifact $IPA_PATH is missing or zero bytes."
+            exit 1
+          fi
+          SIZE_BYTES=$(stat -f%z "$IPA_PATH")
+          SIZE_MB=$(awk "BEGIN {printf \"%.2f\", $SIZE_BYTES / 1048576}")
+          echo "Verified $IPA_NAME: ${SIZE_BYTES} bytes (${SIZE_MB} MB)"
+          unzip -l "$IPA_PATH" | head -n 40 > build/logs/ipa-contents.log
+
+          {
+            echo "## ACID & NITROGEN — iOS Build Summary"
+            echo ""
+            echo "- **Signing mode:** \`${{ steps.signing.outputs.mode }}\`"
+            echo "- **Artifact:** \`$IPA_NAME\` (${SIZE_MB} MB)"
+            if [[ "${{ steps.signing.outputs.mode }}" == "unsigned" ]]; then
+              echo "- **Note:** Unsigned IPA built for compilation verification. It cannot be installed directly on an iPhone/iPad without signing (via Apple Developer GitHub Secrets, AltStore, or Sideloadly)."
+              echo "- **To enable signed builds**, add secrets: \`IOS_CERTIFICATE_BASE64\`, \`IOS_CERTIFICATE_PASSWORD\`, \`IOS_PROVISIONING_PROFILE_BASE64\`, \`APPLE_TEAM_ID\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ACID-NITROGEN-iOS.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: ACID-NITROGEN-iOS.ipa
+          path: build/artifact/ACID-NITROGEN-iOS.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-build-logs
+          path: build/logs/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Cleanup temporary keychain
+        if: always() && steps.signing.outputs.mode == 'signed'
+        run: |
+          security delete-keychain "$RUNNER_TEMP/build.keychain-db" || true
+          rm -f "$RUNNER_TEMP/dist.p12" "$RUNNER_TEMP/profile.mobileprovision" "$RUNNER_TEMP/profile.plist"
